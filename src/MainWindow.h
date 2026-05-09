@@ -15,6 +15,7 @@
 #include <QMainWindow>
 #include <QString>
 #include <QDateTime>
+#include <QFile>
 
 #include "IqRecording.h"
 
@@ -61,6 +62,7 @@ private slots:
     void onExportClicked();
     void onDeleteClicked();
     void onRecordingSelectionChanged();
+    void onMeterDecayTick();
 
 private:
     void buildUI();
@@ -75,6 +77,20 @@ private:
     void refreshLiveLabels();
     void scanRecordingsDirectory();
     QString recordingsDir() const;
+
+    // Decode an incoming TCI binary frame: returns true if it was a valid
+    // IQ frame (type=0, channels=2). On success populates samples and rate.
+    bool parseIqFrame(const QByteArray& payload,
+                      const float*& samplesOut,
+                      int& iqPairsOut,
+                      int& sampleRateOut) const;
+
+    void updateLevelMeter(const float* samples, int iqPairs);
+
+    // WAV writer — minimal float32 stereo (I/Q) RIFF format.
+    bool wavOpen(const QString& path, int sampleRate);
+    void wavAppend(const float* samples, int iqPairs);
+    void wavClose();
 
     TciClient* m_tci{nullptr};
 
@@ -102,6 +118,12 @@ private:
     QLabel* m_rateLabel{};
     QLabel* m_bytesLabel{};
 
+    // Signal level meter — magnitude from |I+jQ| of incoming IQ frames.
+    QProgressBar* m_levelMeter{};
+    QLabel*       m_levelDb{};        // numeric dB readout next to the bar
+    float         m_peakHold{0.f};    // peak-hold value, decays each tick
+    QTimer*       m_meterDecayTimer{nullptr};
+
     // Right panel — recordings list
     QTableWidget* m_recTable{};
     QPushButton*  m_refreshBtn{};
@@ -119,8 +141,12 @@ private:
     QDateTime   m_recordStartedAt;
     qint64      m_bytesCaptured{0};
     qint64      m_framesCaptured{0};
-    QTimer*     m_recordTimer{nullptr};   // ticks ~10 Hz to update progress / time-out
+    qint64      m_iqSamplesWritten{0};   // count of I/Q pairs written to WAV
+    QTimer*     m_recordTimer{nullptr};  // ticks ~10 Hz to update progress / time-out
     IqRecording m_currentRecording;
+    QFile       m_wavFile;
+    int         m_wavSampleRate{0};      // captured from the first IQ frame
+    qint64      m_wavDataChunkPos{0};    // file offset of the WAV "data" size word
 
     // Replay
     QMediaPlayer* m_player{nullptr};

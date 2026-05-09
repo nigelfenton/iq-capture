@@ -6,6 +6,7 @@
 #include <QAudioOutput>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDataStream>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -31,6 +32,11 @@
 #include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
+#include <QtEndian>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
 
 namespace IqCap {
 
@@ -63,6 +69,22 @@ constexpr const char* kRecordActiveStyle =
     "border-radius: 4px; }"
     "QPushButton:hover { background: #3a0a0a; }";
 
+// TCI binary stream header — 16 × uint32 = 64 bytes — matches AetherSDR's
+// TciAudioHeader (which is also used for IQ; type field disambiguates).
+// Documented in AetherSDR/src/core/TciServer.cpp.
+struct TciBinaryHeader {
+    quint32 receiver;     // TRX number
+    quint32 sampleRate;   // Hz
+    quint32 format;       // 0=int16, 1=int24, 2=int32, 3=float32
+    quint32 codec;        // 0 (uncompressed)
+    quint32 crc;          // 0 (unused)
+    quint32 length;       // total real samples in payload (e.g. 2*iqPairs for IQ)
+    quint32 type;         // 0=IQ, 1=RX_AUDIO, 2=TX_AUDIO, 3=TX_CHRONO
+    quint32 channels;     // 1 or 2
+    quint32 reserved[8];
+};
+static_assert(sizeof(TciBinaryHeader) == 64, "TCI binary header must be 64 bytes");
+
 QString hzToMhzString(qint64 hz)
 {
     if (hz == 0) return "—";
@@ -85,6 +107,7 @@ MainWindow::MainWindow(QWidget* parent)
     : QMainWindow(parent),
       m_tci(new TciClient(this)),
       m_recordTimer(new QTimer(this)),
+      m_meterDecayTimer(new QTimer(this)),
       m_player(new QMediaPlayer(this)),
       m_audioOut(new QAudioOutput(this))
 {
@@ -95,6 +118,11 @@ MainWindow::MainWindow(QWidget* parent)
     m_recordTimer->setInterval(100);                 // 10 Hz progress / timeout
     connect(m_recordTimer, &QTimer::timeout,
             this, &MainWindow::onRecordTimerTick);
+
+    m_meterDecayTimer->setInterval(50);              // 20 Hz meter refresh
+    connect(m_meterDecayTimer, &QTimer::timeout,
+            this, &MainWindow::onMeterDecayTick);
+    m_meterDecayTimer->start();
 
     buildUI();
 
@@ -277,6 +305,25 @@ QGroupBox* MainWindow::buildLiveStateGroup()
     addRow("IQ SAMPLE RATE", m_rateLabel);
     addRow("BYTES THIS SESSION", m_bytesLabel);
 
+    // Level meter — peak magnitude of incoming IQ samples (|I+jQ|), with
+    // peak-hold decay.  Doubles as a "data flowing" indicator: silent
+    // means no IQ frames are arriving at all.
+    auto* levCap = new QLabel("LEVEL"); levCap->setStyleSheet(kCaptionStyle);
+    grid->addWidget(levCap);
+    auto* levRow = new QHBoxLayout;
+    m_levelMeter = new QProgressBar;
+    m_levelMeter->setRange(0, 1000);   // 0..1000 = -60..0 dB FS, scaled
+    m_levelMeter->setValue(0);
+    m_levelMeter->setTextVisible(false);
+    m_levelMeter->setFixedHeight(18);
+    m_levelDb = new QLabel("—");
+    m_levelDb->setStyleSheet(
+        "QLabel { color: #00d8ef; font-size: 11px; "
+        "font-family: Consolas, 'Cascadia Mono', monospace; min-width: 60px; }");
+    levRow->addWidget(m_levelMeter, 1);
+    levRow->addWidget(m_levelDb);
+    grid->addLayout(levRow);
+
     return g;
 }
 
@@ -385,15 +432,152 @@ void MainWindow::onIqSampleRateChanged(int /*rate*/)
 
 void MainWindow::onBinaryFrame(const QByteArray& payload)
 {
-    // Per-frame work: count it, count bytes, and (TODO) feed to the WAV
-    // writer when we're recording.  The actual binary IQ frame format
-    // varies between TCI implementations; we'll wire up the parser once
-    // we capture a sample frame from AetherSDR and inspect it.
     ++m_framesCaptured;
     m_bytesCaptured += payload.size();
     m_sbBytes->setText(humanBytes(m_bytesCaptured));
     m_sbFrames->setText(QString("%1 frames").arg(m_framesCaptured));
     m_bytesLabel->setText(humanBytes(m_bytesCaptured));
+
+    const float* samples = nullptr;
+    int   iqPairs = 0;
+    int   rate    = 0;
+    if (!parseIqFrame(payload, samples, iqPairs, rate)) return;
+
+    updateLevelMeter(samples, iqPairs);
+
+    if (m_recording) {
+        // Open the WAV lazily on the first IQ frame so we can use the
+        // sample rate from the actual data stream rather than guessing.
+        if (!m_wavFile.isOpen() && rate > 0) {
+            m_wavSampleRate = rate;
+            wavOpen(m_currentRecording.path, rate);
+        }
+        if (m_wavFile.isOpen()) wavAppend(samples, iqPairs);
+    }
+}
+
+bool MainWindow::parseIqFrame(const QByteArray& payload,
+                              const float*& samplesOut,
+                              int& iqPairsOut,
+                              int& sampleRateOut) const
+{
+    if (payload.size() < int(sizeof(TciBinaryHeader))) return false;
+    TciBinaryHeader hdr;
+    std::memcpy(&hdr, payload.constData(), sizeof(hdr));
+
+    // The header fields are written in native byte order by AetherSDR
+    // (memcpy of the struct, no swapping). We read them the same way.
+    if (hdr.type     != 0)     return false;   // 0 = IQ
+    if (hdr.channels != 2)     return false;   // I+Q = stereo
+    if (hdr.format   != 3)     return false;   // 3 = float32
+
+    const int payloadBytes  = int(payload.size() - sizeof(hdr));
+    const int floats        = payloadBytes / int(sizeof(float));
+    const int expectedIqPairs = int(hdr.length) / 2;
+
+    // Trust the actual byte count over the header `length` if they
+    // disagree — header could be truncated mid-stream.
+    const int iqPairs = std::min(floats / 2, expectedIqPairs);
+    if (iqPairs <= 0) return false;
+
+    samplesOut   = reinterpret_cast<const float*>(payload.constData() + sizeof(hdr));
+    iqPairsOut   = iqPairs;
+    sampleRateOut = int(hdr.sampleRate);
+    return true;
+}
+
+void MainWindow::updateLevelMeter(const float* samples, int iqPairs)
+{
+    // Peak |I+jQ| over the frame.  Float32 IQ from a Flex DAX stream
+    // is normalised so 1.0 ≈ full scale; clamp accordingly.
+    float peak = 0.f;
+    for (int i = 0; i < iqPairs; ++i) {
+        const float I = samples[i * 2 + 0];
+        const float Q = samples[i * 2 + 1];
+        const float mag = std::sqrt(I * I + Q * Q);
+        if (mag > peak) peak = mag;
+    }
+    if (peak > m_peakHold) m_peakHold = peak;
+}
+
+void MainWindow::onMeterDecayTick()
+{
+    // 20 Hz refresh: render the peak-hold value, then decay it for the
+    // next frame so the bar drops back smoothly when the signal goes.
+    const float v = std::clamp(m_peakHold, 0.0f, 1.0f);
+    if (v > 0.f) {
+        const float db = 20.0f * std::log10(v);
+        // Map -60..0 dB to 0..1000 on the progress bar.
+        const int barVal = std::clamp(int((db + 60.0f) * (1000.0f / 60.0f)), 0, 1000);
+        m_levelMeter->setValue(barVal);
+        m_levelDb->setText(QString::asprintf("%+5.1f dBFS", double(db)));
+    } else {
+        m_levelMeter->setValue(0);
+        m_levelDb->setText("—");
+    }
+    m_peakHold *= 0.85f;          // -1.4 dB per tick (~28 dB/s)
+    if (m_peakHold < 1e-6f) m_peakHold = 0.f;
+}
+
+// ── WAV writer (float32 stereo, IQ as L/R) ──────────────────────────────
+
+bool MainWindow::wavOpen(const QString& path, int sampleRate)
+{
+    m_wavFile.setFileName(path);
+    if (!m_wavFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+
+    // RIFF header for IEEE float (format=3), 2 channels, sampleRate Hz,
+    // 32-bit samples.  We back-patch the size fields on close.
+    QByteArray hdr;
+    QDataStream ds(&hdr, QIODevice::WriteOnly);
+    ds.setByteOrder(QDataStream::LittleEndian);
+
+    ds.writeRawData("RIFF", 4);
+    ds << quint32(0);                       // size — patched on close
+    ds.writeRawData("WAVE", 4);
+
+    ds.writeRawData("fmt ", 4);
+    ds << quint32(16);                      // fmt chunk size
+    ds << quint16(3);                       // 3 = IEEE float
+    ds << quint16(2);                       // channels
+    ds << quint32(sampleRate);              // sample rate
+    ds << quint32(sampleRate * 2 * 4);      // byte rate
+    ds << quint16(2 * 4);                   // block align
+    ds << quint16(32);                      // bits per sample
+
+    ds.writeRawData("data", 4);
+    m_wavDataChunkPos = hdr.size();
+    ds << quint32(0);                       // data size — patched on close
+
+    m_wavFile.write(hdr);
+    m_iqSamplesWritten = 0;
+    return true;
+}
+
+void MainWindow::wavAppend(const float* samples, int iqPairs)
+{
+    if (!m_wavFile.isOpen() || iqPairs <= 0) return;
+    // Float32 IQ pairs are already in the layout WAV expects: L=I, R=Q.
+    const qint64 bytes = qint64(iqPairs) * 2 * sizeof(float);
+    m_wavFile.write(reinterpret_cast<const char*>(samples), bytes);
+    m_iqSamplesWritten += iqPairs;
+}
+
+void MainWindow::wavClose()
+{
+    if (!m_wavFile.isOpen()) return;
+    const qint64 dataBytes = m_wavFile.pos() - m_wavDataChunkPos - 4;
+    const qint64 riffSize  = m_wavFile.pos() - 8;
+
+    m_wavFile.seek(4);
+    quint32 v = quint32(riffSize);
+    m_wavFile.write(reinterpret_cast<const char*>(&v), 4);
+
+    m_wavFile.seek(m_wavDataChunkPos);
+    v = quint32(dataBytes);
+    m_wavFile.write(reinterpret_cast<const char*>(&v), 4);
+
+    m_wavFile.close();
 }
 
 void MainWindow::refreshLiveLabels()
@@ -444,11 +628,10 @@ void MainWindow::startRecording()
     m_framesCaptured = 0;
     m_recordStartedAt = QDateTime::currentDateTime();
 
-    // Tell the TCI server to start sending IQ for our chosen channel.
-    // Exact command varies — `iq_start:<rx>,<chan>;` is the common form.
-    m_tci->send(QString("iq_start:%1,%2;")
-                    .arg(m_receiverCombo->currentText())
-                    .arg(m_channelCombo->currentText()));
+    // Tell the TCI server to start sending IQ for our chosen receiver.
+    // AetherSDR's TCI takes a single TRX argument: `iq_start:<trx>;`.
+    // The receiver combo's index IS the TRX number.
+    m_tci->send(QString("iq_start:%1;").arg(m_receiverCombo->currentIndex()));
 
     setRecordingState(true);
     m_recordTimer->start();
@@ -457,13 +640,15 @@ void MainWindow::startRecording()
 void MainWindow::stopRecording()
 {
     m_recordTimer->stop();
-    m_tci->send(QString("iq_stop:%1,%2;")
-                    .arg(m_receiverCombo->currentText())
-                    .arg(m_channelCombo->currentText()));
+    m_tci->send(QString("iq_stop:%1;").arg(m_receiverCombo->currentIndex()));
+
+    wavClose();
 
     m_currentRecording.durationMs =
         m_recordStartedAt.msecsTo(QDateTime::currentDateTime());
-    m_currentRecording.fileSizeBytes = m_bytesCaptured;
+    m_currentRecording.fileSizeBytes = QFileInfo(m_currentRecording.path).size();
+    if (m_wavSampleRate > 0)
+        m_currentRecording.sampleRateHz = m_wavSampleRate;
 
     // Write the sidecar JSON next to the WAV (placeholder — real WAV
     // writer comes later).
