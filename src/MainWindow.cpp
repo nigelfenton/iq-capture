@@ -268,7 +268,7 @@ void MainWindow::appendLogLine(const QString& dir, const QString& line)
     m_tciLog->appendHtml(QString(
         "<span style='color:#6b8099'>%1</span> "
         "<span style='color:%2'>%3 %4</span>")
-        .arg(ts, color, dir, line.toHtmlEscaped()));
+        .arg(ts, color, dir.toHtmlEscaped(), line.toHtmlEscaped()));
 }
 
 void MainWindow::sendAndLog(const QString& cmd)
