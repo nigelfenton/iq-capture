@@ -145,9 +145,11 @@ private:
     QLineEdit*      m_sendEdit{};
     QPushButton*    m_sendBtn{};
     QPushButton*    m_clearLogBtn{};
+    QLineEdit*      m_filterEdit{};       // comma-separated prefixes to hide
 
     void appendLogLine(const QString& dir, const QString& line);
     void sendAndLog(const QString& cmd);   // wrapper that logs outgoing
+    bool isFilteredOut(const QString& line) const;
 
     // Recording state
     bool        m_recording{false};

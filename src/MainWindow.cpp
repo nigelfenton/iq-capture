@@ -218,6 +218,20 @@ void MainWindow::buildUI()
         auto* col = new QVBoxLayout(g);
         col->setSpacing(4);
 
+        // Filter row — hide noisy events by prefix (defaults to s-meter spam).
+        {
+            auto* row = new QHBoxLayout;
+            auto* l = new QLabel("Hide prefixes:");
+            l->setStyleSheet(kCaptionStyle);
+            m_filterEdit = new QLineEdit("rx_smeter,rx_sensors,tx_sensors");
+            m_filterEdit->setToolTip(
+                "Comma-separated command-name prefixes to hide from the log.\n"
+                "e.g. 'rx_smeter,vfo' will hide all rx_smeter:* and vfo:* events.");
+            row->addWidget(l);
+            row->addWidget(m_filterEdit, 1);
+            col->addLayout(row);
+        }
+
         m_tciLog = new QPlainTextEdit;
         m_tciLog->setReadOnly(true);
         m_tciLog->setMaximumBlockCount(500);
@@ -258,6 +272,11 @@ void MainWindow::buildUI()
 void MainWindow::appendLogLine(const QString& dir, const QString& line)
 {
     if (!m_tciLog) return;
+
+    // Drop incoming lines matching the user's hide-prefix list.  Outgoing
+    // lines (>>) and our own diagnostics always show.
+    if (dir == "<<" && isFilteredOut(line)) return;
+
     const QString ts = QDateTime::currentDateTime().toString("HH:mm:ss.zzz");
     // Color by direction: cyan in, amber out, red errors
     QString color = "#dde6f0";
@@ -269,6 +288,22 @@ void MainWindow::appendLogLine(const QString& dir, const QString& line)
         "<span style='color:#6b8099'>%1</span> "
         "<span style='color:%2'>%3 %4</span>")
         .arg(ts, color, dir.toHtmlEscaped(), line.toHtmlEscaped()));
+}
+
+bool MainWindow::isFilteredOut(const QString& line) const
+{
+    if (!m_filterEdit) return false;
+    const QString text = m_filterEdit->text().trimmed();
+    if (text.isEmpty()) return false;
+    // Get the command prefix (text before first colon).
+    const int colon = line.indexOf(':');
+    const QString cmd = (colon < 0 ? line : line.left(colon)).trimmed();
+    for (const QString& raw : text.split(',', Qt::SkipEmptyParts)) {
+        const QString prefix = raw.trimmed();
+        if (!prefix.isEmpty() && cmd.startsWith(prefix, Qt::CaseInsensitive))
+            return true;
+    }
+    return false;
 }
 
 void MainWindow::sendAndLog(const QString& cmd)
