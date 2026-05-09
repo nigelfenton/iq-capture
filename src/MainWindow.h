@@ -31,6 +31,7 @@ class QGroupBox;
 class QTimer;
 class QMediaPlayer;
 class QAudioOutput;
+class QPlainTextEdit;
 
 namespace IqCap {
 
@@ -63,6 +64,9 @@ private slots:
     void onDeleteClicked();
     void onRecordingSelectionChanged();
     void onMeterDecayTick();
+    void onRawTextReceived(const QString& line);
+    void onSendRawClicked();
+    void onClearLogClicked();
 
 private:
     void buildUI();
@@ -135,6 +139,15 @@ private:
     QLabel* m_sbConn{};
     QLabel* m_sbBytes{};
     QLabel* m_sbFrames{};
+
+    // TCI traffic log — diagnostic aid for protocol debugging.
+    QPlainTextEdit* m_tciLog{};
+    QLineEdit*      m_sendEdit{};
+    QPushButton*    m_sendBtn{};
+    QPushButton*    m_clearLogBtn{};
+
+    void appendLogLine(const QString& dir, const QString& line);
+    void sendAndLog(const QString& cmd);   // wrapper that logs outgoing
 
     // Recording state
     bool        m_recording{false};

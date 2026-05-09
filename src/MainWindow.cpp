@@ -20,6 +20,7 @@
 #include <QLineEdit>
 #include <QMediaPlayer>
 #include <QMessageBox>
+#include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QSpinBox>
@@ -132,6 +133,7 @@ MainWindow::MainWindow(QWidget* parent)
     connect(m_tci, &TciClient::modeChanged,          this, &MainWindow::onModeChanged);
     connect(m_tci, &TciClient::iqSampleRateChanged,  this, &MainWindow::onIqSampleRateChanged);
     connect(m_tci, &TciClient::binaryFrameReceived,  this, &MainWindow::onBinaryFrame);
+    connect(m_tci, &TciClient::rawTextReceived,      this, &MainWindow::onRawTextReceived);
 
     refreshLiveLabels();
     scanRecordingsDirectory();
@@ -210,6 +212,38 @@ void MainWindow::buildUI()
     split->setStretchFactor(1, 3);
     main->addWidget(split, 1);
 
+    // ── TCI traffic log ───────────────────────────────────────────────
+    {
+        auto* g = new QGroupBox("TCI TRAFFIC");
+        auto* col = new QVBoxLayout(g);
+        col->setSpacing(4);
+
+        m_tciLog = new QPlainTextEdit;
+        m_tciLog->setReadOnly(true);
+        m_tciLog->setMaximumBlockCount(500);
+        m_tciLog->setFixedHeight(120);
+        m_tciLog->setStyleSheet(
+            "QPlainTextEdit { background-color: #050a14; color: #dde6f0; "
+            "border: 1px solid #1c2a40; "
+            "font-family: Consolas, 'Cascadia Mono', monospace; font-size: 11px; }");
+        col->addWidget(m_tciLog);
+
+        auto* row = new QHBoxLayout;
+        m_sendEdit = new QLineEdit;
+        m_sendEdit->setPlaceholderText("Send raw TCI command (e.g. iq_start:0;)");
+        m_sendBtn  = new QPushButton("Send");
+        m_clearLogBtn = new QPushButton("Clear");
+        connect(m_sendBtn,     &QPushButton::clicked,    this, &MainWindow::onSendRawClicked);
+        connect(m_sendEdit,    &QLineEdit::returnPressed, this, &MainWindow::onSendRawClicked);
+        connect(m_clearLogBtn, &QPushButton::clicked,    this, &MainWindow::onClearLogClicked);
+        row->addWidget(m_sendEdit, 1);
+        row->addWidget(m_sendBtn);
+        row->addWidget(m_clearLogBtn);
+        col->addLayout(row);
+
+        main->addWidget(g);
+    }
+
     // ── Status bar counters ───────────────────────────────────────────
     m_sbConn   = new QLabel("Disconnected");
     m_sbBytes  = new QLabel("0 B");
@@ -217,6 +251,48 @@ void MainWindow::buildUI()
     statusBar()->addPermanentWidget(m_sbConn);
     statusBar()->addPermanentWidget(m_sbBytes);
     statusBar()->addPermanentWidget(m_sbFrames);
+}
+
+// ── TCI log helpers ─────────────────────────────────────────────────────
+
+void MainWindow::appendLogLine(const QString& dir, const QString& line)
+{
+    if (!m_tciLog) return;
+    const QString ts = QDateTime::currentDateTime().toString("HH:mm:ss.zzz");
+    // Color by direction: cyan in, amber out, red errors
+    QString color = "#dde6f0";
+    if      (dir == ">>")  color = "#ffaa00";
+    else if (dir == "<<")  color = "#00d8ef";
+    else if (dir == "!!")  color = "#ff5050";
+    else if (dir == "BIN") color = "#4cff7c";
+    m_tciLog->appendHtml(QString(
+        "<span style='color:#6b8099'>%1</span> "
+        "<span style='color:%2'>%3 %4</span>")
+        .arg(ts, color, dir, line.toHtmlEscaped()));
+}
+
+void MainWindow::sendAndLog(const QString& cmd)
+{
+    appendLogLine(">>", cmd);
+    m_tci->send(cmd);
+}
+
+void MainWindow::onRawTextReceived(const QString& line)
+{
+    appendLogLine("<<", line);
+}
+
+void MainWindow::onSendRawClicked()
+{
+    const QString cmd = m_sendEdit->text().trimmed();
+    if (cmd.isEmpty()) return;
+    sendAndLog(cmd.endsWith(';') ? cmd : cmd + ";");
+    m_sendEdit->clear();
+}
+
+void MainWindow::onClearLogClicked()
+{
+    if (m_tciLog) m_tciLog->clear();
 }
 
 QGroupBox* MainWindow::buildSourceGroup()
@@ -631,7 +707,7 @@ void MainWindow::startRecording()
     // Tell the TCI server to start sending IQ for our chosen receiver.
     // AetherSDR's TCI takes a single TRX argument: `iq_start:<trx>;`.
     // The receiver combo's index IS the TRX number.
-    m_tci->send(QString("iq_start:%1;").arg(m_receiverCombo->currentIndex()));
+    sendAndLog(QString("iq_start:%1;").arg(m_receiverCombo->currentIndex()));
 
     setRecordingState(true);
     m_recordTimer->start();
@@ -640,7 +716,7 @@ void MainWindow::startRecording()
 void MainWindow::stopRecording()
 {
     m_recordTimer->stop();
-    m_tci->send(QString("iq_stop:%1;").arg(m_receiverCombo->currentIndex()));
+    sendAndLog(QString("iq_stop:%1;").arg(m_receiverCombo->currentIndex()));
 
     wavClose();
 
