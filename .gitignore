@@ -1,0 +1,23 @@
+build/
+build-*/
+out/
+*.exe
+*.obj
+*.pdb
+*.ilk
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+CMakeUserPresets.json
+*.user
+.vs/
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+.DS_Store
+*.log
+
+# IQ recordings — too big for git, kept local only
+recordings/
+*.iq.wav
